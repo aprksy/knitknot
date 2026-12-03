@@ -460,10 +460,10 @@ func (s *Storage) AddEdgeWithMeta(from, to, kind string, props map[string]any, s
 	fromID, fromOk := s.ResolveNode(from)
 	toID, toOk := s.ResolveNode(to)
 	if !fromOk {
-		return fmt.Errorf("source node %q not found (by id or fqn)", from)
+		return fmt.Errorf("source node %q not found (looked up by id, then by fqn)", from)
 	}
 	if !toOk {
-		return fmt.Errorf("target node %q not found (by id or fqn)", to)
+		return fmt.Errorf("target node %q not found (looked up by id, then by fqn)", to)
 	}
 	if s.batchTx != nil {
 		return s.addEdgeWithMetaTx(s.batchTx, fromID, toID, kind, props, source, transaction)

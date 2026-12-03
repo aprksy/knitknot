@@ -138,15 +138,27 @@ types.Node.FQN  string  // optional, omitempty; stable across stores
 - The consumer (a metadata-catalog blueprint) becomes the place where
   OpenMetadata compatibility is decided, which is what the owner asked for.
 
-## Open decisions
+## Resolved decisions
 
-- Whether `CONNECT` should resolve by FQN **only** when the ID lookup misses, or
-  always prefer FQN when both are present. Miss-then-FQN is the safer default.
-- Whether `FQN` segments may contain `.` and, if so, the escaping rule.
-  OpenMetadata does not escape; copying that is the default.
-- Whether uniqueness is enforced on `FQN` alone or on `(label, FQN)`.
-- Whether the duplicate-FQN error names the existing node's ID in its message
-  (helpful for the caller, cheap to add).
+All four were settled by the owner with a one-word go-ahead; the defaults the
+implementation already shipped are now the decision, not a guess.
+
+- **Resolution order — literal ID first, then FQN (miss-then-FQN).** A literal
+  ID that exists wins, so a caller that happens to use a name identical to some
+  node's ID keeps the old meaning. Resolution is `ResolveNode(ref)` on both
+  backends.
+- **No escaping; `.` is the separator and may not appear inside a segment.**
+  OpenMetadata does not escape either, and a name is a plain dotted string. A
+  caller needing a literal dot inside a segment needs a different identity
+  scheme; this is a deliberate limit, not an oversight.
+- **Uniqueness on `FQN` alone, not `(label, FQN)`.** A name is globally unique
+  among live nodes, which is what makes a bare `CONNECT a.b.c --rel--> d.e.f`
+  unambiguous without repeating the label. Two labels sharing one name is a
+  caller error the store refuses.
+- **The duplicate error names the holder:** `duplicate fqn "x" (already held by
+  node n1)`. Resolution failures say both paths were tried: `source node "x"
+  not found (looked up by id, then by fqn)`. A caller can act on either without
+  guessing which lookup missed.
 
 ## Verification (measured)
 
@@ -158,8 +170,8 @@ types.Node.FQN  string  // optional, omitempty; stable across stores
   `-- Connected hr.employee.id --has--> hr.employee.id.email`. Before the
   change the same `CONNECT` printed `Error: source node not found`.
 - Duplicate name: `Error: duplicate fqn "hr.employee.id" (already held by node n1)`.
-- Unknown name: `Error: source node "hr.nope" not found (by id or fqn)` — the
-  message now names both resolution paths.
+- Unknown name: `Error: source node "hr.nope" not found (looked up by id, then
+  by fqn)` — the message now names both resolution paths.
 - Literal ID still wins: `CONNECT n1 --has--> n2` unchanged.
 - Golden file: a store written by the pre-change binary (built from a stashed
   tree) loads under the new one — `-- Loaded 2 nodes, 1 edges from old.gob` —
