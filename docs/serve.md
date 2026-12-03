@@ -42,7 +42,7 @@ curl -X POST localhost:8080/v1/execute -H 'Content-Type: application/json' \
 | Field | Present when | Meaning |
 |---|---|---|
 | `ok` | always | `false` means nothing was executed |
-| `results` | always (possibly `[]`) | rows: `{var: {id, label, props}}` |
+| `results` | always (possibly `[]`) | rows: `{var: {id, label, props}}` (`fqn` is a node field, not a row field — see `props`) |
 | `node_id` | node writes | `ADDNODE` → new id; `UPDATE`/`DELETE NODE` → target id |
 | `edge_id` | edge writes | `CONNECT`/`UPDATE`/`DELETE EDGE`, storage form `from->to@kind` |
 | `verb` | `DEFINE` | the registered verb name |

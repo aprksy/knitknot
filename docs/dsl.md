@@ -8,6 +8,7 @@ Besides queries, one write statement per program:
 
 ```text
 ADDNODE Label key=value ...          → creates a node, returns its ID
+ADDNODE Label FQN <name> key=value   → creates a node with a stable name (ADR 0013)
 CONNECT A --rel--> B                 → connects two nodes (props in the arrow: --rel k=v-->)
 UPDATE NODE <id> key=value ...       → merges properties into a node
 UPDATE EDGE A --rel--> B key=value   → merges properties into an edge
@@ -21,6 +22,13 @@ DEFINE <verb> TO <Label> VIA <prop>  → registers relationship semantics
 - Writes return IDs everywhere (REPL output and `GraphEngine.Execute`),
   and every write fails before mutating: a dangling `CONNECT` or a
   missing update/delete target changes nothing.
+- **Stable names (ADR 0013).** `FQN <name>` gives a node a dotted name
+  (`hr.employee.id`) that survives a re-import and a cross-store copy,
+  unlike the insertion ID. `CONNECT` accepts either an ID or a name:
+  `CONNECT hr.employee.id --has--> hr.employee.id.email`. A literal ID
+  wins when both match. A duplicate name among live nodes is an error
+  naming the holder; tombstoning a node frees its name. A name is
+  optional — a node without one is addressable by ID only.
 - `dsl.NewParser(s).ParseProgram()` parses either half (read or write);
   `engine.Execute(ctx, prog)` runs it — the same path the REPL uses.
 

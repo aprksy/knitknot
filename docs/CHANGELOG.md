@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Stable node names (ADR 0013, Part A): `ADDNODE <Label> FQN <name>` stores
+  an optional dotted name on the node, and `CONNECT` resolves an endpoint by
+  name when no node carries it as an ID. A duplicate name among live nodes is
+  an error naming the holder; tombstoning frees the name. `types.Node` gains
+  one optional field, so pre-FQN stores load with it empty and no format
+  version bump. Implemented on both the inmem and bolt backends.
 - Write statements in the DSL (ADR 0009, W1–W3): `ADDNODE`,
   `CONNECT A --rel--> B`, `UPDATE NODE|EDGE`, `DELETE NODE|EDGE`,
   `DEFINE` parse through `pkg/dsl` (`ParseProgram`) and execute through
