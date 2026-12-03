@@ -179,11 +179,18 @@ func (p *Parser) parseWriteStatement() (*WriteStatement, error) {
 			return nil, fmt.Errorf("ADDNODE needs a label, got %v at pos %d", p.curToken.Type, p.curToken.PosX)
 		}
 		label := p.curToken.Literal
+		fqn, err := p.parseOptionalFQN()
+		if err != nil {
+			return nil, err
+		}
+		if p.peekToken.Type == Ident && strings.EqualFold(p.peekToken.Literal, "fqn") {
+			return nil, fmt.Errorf("duplicate fqn clause at pos %d", p.peekToken.PosX)
+		}
 		props, err := p.parseProps()
 		if err != nil {
 			return nil, err
 		}
-		return &WriteStatement{Op: op, Label: label, Props: props}, nil
+		return &WriteStatement{Op: op, Label: label, FQN: fqn, Props: props}, nil
 	case WriteConnect:
 		// CONNECT <from> --<rel> [k=v ...]--> <to> (props inside the arrow,
 		// mirroring the REPL; no trailing props).
@@ -320,12 +327,68 @@ func (p *Parser) parseDefine() (*WriteStatement, error) {
 // nodeID reads one endpoint/id: a bare word, a quoted string, or a number.
 // The REPL accepts any raw string as an id; the grammar asks multi-word or
 // odd ids to be quoted.
+// nodeID reads one endpoint reference: a bare token, or a dotted name
+// (a.b.c lexes as Ident/Dot/Ident, so the segments are reassembled).
+// A dotted reference is resolved as an FQN when no node carries it as an
+// ID (ADR 0013).
 func (p *Parser) nodeID(what string) (string, error) {
-	switch p.curToken.Type {
-	case Ident, String, Number:
-		return p.curToken.Literal, nil
+	var b strings.Builder
+	for {
+		switch p.curToken.Type {
+		case Ident, String, Number:
+			b.WriteString(p.curToken.Literal)
+		case Dot:
+			b.WriteString(".")
+		default:
+			if b.Len() == 0 {
+				return "", fmt.Errorf("expected %s, got %v at pos %d", what, p.curToken.Type, p.curToken.PosX)
+			}
+			return b.String(), nil
+		}
+		if p.peekToken.Type == Dot {
+			p.nextToken() // cur = the dot
+			b.WriteString(".")
+			p.nextToken() // cur = next segment
+			continue
+		}
+		return b.String(), nil
 	}
-	return "", fmt.Errorf("expected %s, got %v at pos %d", what, p.curToken.Type, p.curToken.PosX)
+}
+
+// parseOptionalFQN consumes a leading "FQN <name>" clause on ADDNODE.
+// The name may be bare (a.b.c lexes as Ident/Dot/Ident, so dots are
+// reassembled), single-quoted, or a number.
+func (p *Parser) parseOptionalFQN() (string, error) {
+	if p.peekToken.Type != Ident || !strings.EqualFold(p.peekToken.Literal, "fqn") {
+		return "", nil
+	}
+	p.nextToken() // cur = "fqn"
+	p.nextToken() // cur = first token of the name
+	var b strings.Builder
+	for {
+		switch p.curToken.Type {
+		case Ident, Number:
+			b.WriteString(p.curToken.Literal)
+		case String:
+			b.WriteString(p.curToken.Literal)
+		case Dot:
+			b.WriteString(".")
+		default:
+			return "", fmt.Errorf("expected fqn name, got %v at pos %d", p.curToken.Type, p.curToken.PosX)
+		}
+		if p.peekToken.Type == Dot {
+			p.nextToken() // cur = the dot
+			b.WriteString(".")
+			p.nextToken() // cur = first token of the next segment
+			continue
+		}
+		break
+	}
+	name := b.String()
+	if name == "" {
+		return "", fmt.Errorf("fqn name must not be empty")
+	}
+	return name, nil
 }
 
 // parseProps parses trailing key=value pairs. It stops before EOF, before

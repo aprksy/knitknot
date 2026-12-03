@@ -47,8 +47,63 @@ func (s *Storage) AddNode(label string, props map[string]any) (string, error) {
 	return s.AddNodeWithMeta(label, props, "", "")
 }
 
+// AddNodeFQN is AddNode with a stable name. fqn must be non-empty and
+// unique among live nodes; a duplicate errors naming the holder.
+func (s *Storage) AddNodeFQN(label, fqn string, props map[string]any) (string, error) {
+	return s.AddNodeFQNWithMeta(label, fqn, props, "", "")
+}
+
+// AddNodeFQNWithMeta is AddNodeFQN carrying provenance (sync path).
+func (s *Storage) AddNodeFQNWithMeta(label, fqn string, props map[string]any, source, transaction string) (string, error) {
+	if fqn == "" {
+		return "", errors.New("fqn must not be empty")
+	}
+	if holder, ok := s.GetNodeByFQN(fqn); ok {
+		return "", fmt.Errorf("duplicate fqn %q (already held by node %s)", fqn, holder.ID)
+	}
+	return s.addNodeWithMeta(label, props, source, transaction, fqn)
+}
+
+// GetNodeByFQN returns the live node carrying fqn.
+func (s *Storage) GetNodeByFQN(fqn string) (*types.Node, bool) {
+	if fqn == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, n := range s.nodes {
+		if n.FQN == fqn && n.DeletedAt == nil {
+			return n, true
+		}
+	}
+	return nil, false
+}
+
+// ResolveNode maps a literal ID or an FQN to a current node ID. A
+// literal ID that exists wins (miss-then-FQN, ADR 0013).
+func (s *Storage) ResolveNode(ref string) (string, bool) {
+	if ref == "" {
+		return "", false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if n, ok := s.nodes[ref]; ok && n.DeletedAt == nil {
+		return ref, true
+	}
+	for _, n := range s.nodes {
+		if n.FQN == ref && n.DeletedAt == nil {
+			return n.ID, true
+		}
+	}
+	return "", false
+}
+
 // version: write-path — AddNodeWithMeta records the initial snapshot + create event.
 func (s *Storage) AddNodeWithMeta(label string, props map[string]any, source, transaction string) (string, error) {
+	return s.addNodeWithMeta(label, props, source, transaction, "")
+}
+
+func (s *Storage) addNodeWithMeta(label string, props map[string]any, source, transaction, fqn string) (string, error) {
 	id := generateID()
 	now := s.clock()
 	rev := int64(s.revCounter.Add(1))
@@ -56,6 +111,7 @@ func (s *Storage) AddNodeWithMeta(label string, props map[string]any, source, tr
 	node := &types.Node{
 		ID:         id,
 		Label:      label,
+		FQN:        fqn,
 		Props:      copyMap(props),
 		Subgraphs:  map[string]*types.Subgraph{},
 		CreatedRev: rev,
@@ -115,17 +171,15 @@ func (s *Storage) AddEdge(from, to, kind string, props map[string]any) error {
 
 // version: edge — AddEdgeWithMeta records the initial snapshot + create event.
 func (s *Storage) AddEdgeWithMeta(from, to, kind string, props map[string]any, source, transaction string) error {
-	s.mu.RLock()
-	_, fromOk := s.nodes[from]
-	_, toOk := s.nodes[to]
-	s.mu.RUnlock()
-
+	fromID, fromOk := s.ResolveNode(from)
+	toID, toOk := s.ResolveNode(to)
 	if !fromOk {
-		return errors.New("source node not found")
+		return fmt.Errorf("source node %q not found (by id or fqn)", from)
 	}
 	if !toOk {
-		return errors.New("target node not found")
+		return fmt.Errorf("target node %q not found (by id or fqn)", to)
 	}
+	from, to = fromID, toID
 
 	now := s.clock()
 	rev := int64(s.revCounter.Add(1))
@@ -476,6 +530,7 @@ func (s *Storage) DeleteNodeWithMeta(id, source, transaction string) error {
 		Deleted:     true,
 	})
 	n.DeletedAt = &now
+	n.FQN = "" // version: fqn — a tombstoned name is free for reuse
 	s.eventLog = append(s.eventLog, types.Event{
 		Rev:         rev,
 		EventTime:   now,

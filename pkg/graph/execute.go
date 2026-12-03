@@ -62,7 +62,12 @@ func (ge *GraphEngine) executeWrite(w *dsl.WriteStatement) (*ExecuteResult, erro
 		if err != nil {
 			return nil, err
 		}
-		id, err := ge.AddNode(w.Label, props)
+		var id string
+		if w.FQN != "" {
+			id, err = ge.AddNodeFQN(w.Label, w.FQN, props)
+		} else {
+			id, err = ge.AddNode(w.Label, props)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -169,7 +169,7 @@ func runSync(fromURI, toURI string, prune bool) error {
 				continue
 			}
 		}
-		newID, err := addNodeSync(toSE, sn.Label, sn.Props, tx)
+		newID, err := addNodeSync(toSE, sn.FQN, sn.Label, sn.Props, tx)
 		if err != nil {
 			return fmt.Errorf("sync: add node %q: %w", sn.ID, err)
 		}
@@ -246,7 +246,14 @@ type syncMetaStore interface {
 // store: sync — provenance source recorded on every synced snapshot.
 const syncSource = "sync"
 
-func addNodeSync(s storage.StorageEngine, label string, props map[string]any, tx string) (string, error) {
+func addNodeSync(s storage.StorageEngine, fqn, label string, props map[string]any, tx string) (string, error) {
+	if fqn != "" {
+		if fs, ok := s.(interface {
+			AddNodeFQNWithMeta(label, fqn string, props map[string]any, source, transaction string) (string, error)
+		}); ok {
+			return fs.AddNodeFQNWithMeta(label, fqn, props, syncSource, tx)
+		}
+	}
 	if ms, ok := s.(syncMetaStore); ok {
 		return ms.AddNodeWithMeta(label, props, syncSource, tx)
 	}

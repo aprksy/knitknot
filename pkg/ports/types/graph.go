@@ -35,8 +35,13 @@ type Event struct {
 
 // Node and Edge remain concrete types
 type Node struct {
-	ID        string               `json:"id"`
-	Label     string               `json:"label"`
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	// FQN is an optional stable name, dotted by convention
+	// (service.database.schema.table). Unlike ID it survives a re-import
+	// and a cross-store copy, so an edge can address a node by name.
+	// Empty means "no stable name" — addressable by ID only.
+	FQN       string               `json:"fqn,omitempty"`
 	Props     map[string]any       `json:"props"`
 	Subgraphs map[string]*Subgraph `json:"subgraphs,omitempty"`
 	// version: node-history — append-only snapshots, newest last; len >= 1.

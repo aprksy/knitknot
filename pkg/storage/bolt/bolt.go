@@ -32,6 +32,7 @@ func init() {
 // exact inmem match) while the bucket keeps a durable copy.
 var (
 	bkNodes        = []byte("nodes")
+	bkNodesByFQN   = []byte("nodesByFQN") // version: fqn — name -> node id
 	bkEdges        = []byte("edges")
 	bkNodesByLabel = []byte("nodesByLabel")
 	bkEdgesByFrom  = []byte("edgesByFrom")
@@ -45,7 +46,7 @@ var (
 )
 
 var allBuckets = [][]byte{
-	bkNodes, bkEdges, bkNodesByLabel, bkEdgesByFrom, bkEdgesByTo,
+	bkNodes, bkNodesByFQN, bkEdges, bkNodesByLabel, bkEdgesByFrom, bkEdgesByTo,
 	bkEdgesByKind, bkStixIndex, bkEdgeDedup, bkHistory, bkEvents, bkMeta,
 }
 
@@ -295,14 +296,23 @@ func (s *Storage) AddNode(label string, props map[string]any) (string, error) {
 	return s.AddNodeWithMeta(label, props, "", "")
 }
 
-func (s *Storage) AddNodeWithMeta(label string, props map[string]any, source, transaction string) (string, error) {
-	if s.batchTx != nil {
-		return s.addNodeWithMetaTx(s.batchTx, label, props, source, transaction)
+// AddNodeFQN is AddNode with a stable name; duplicate live FQNs error.
+func (s *Storage) AddNodeFQN(label, fqn string, props map[string]any) (string, error) {
+	return s.AddNodeFQNWithMeta(label, fqn, props, "", "")
+}
+
+// AddNodeFQNWithMeta is AddNodeWithMeta carrying a stable name.
+func (s *Storage) AddNodeFQNWithMeta(label, fqn string, props map[string]any, source, transaction string) (string, error) {
+	if fqn == "" {
+		return "", errors.New("fqn must not be empty")
 	}
 	var id string
 	err := s.db.Update(func(tx *bolt.Tx) error {
+		if err := s.checkFQNFreeTx(tx, fqn); err != nil {
+			return err
+		}
 		var err error
-		id, err = s.addNodeWithMetaTx(tx, label, props, source, transaction)
+		id, err = s.addNodeWithMetaTx(tx, label, props, source, transaction, fqn)
 		return err
 	})
 	if err != nil {
@@ -311,7 +321,84 @@ func (s *Storage) AddNodeWithMeta(label string, props map[string]any, source, tr
 	return id, nil
 }
 
-func (s *Storage) addNodeWithMetaTx(tx *bolt.Tx, label string, props map[string]any, source, transaction string) (string, error) {
+// GetNodeByFQN returns the live node carrying fqn.
+func (s *Storage) GetNodeByFQN(fqn string) (*types.Node, bool) {
+	if fqn == "" {
+		return nil, false
+	}
+	var out *types.Node
+	_ = s.view(func(tx *bolt.Tx) error {
+		id, ok := getIDByFQN(tx, fqn)
+		if !ok {
+			return nil
+		}
+		if n, ok := getNode(tx, id); ok && n.DeletedAt == nil {
+			out = n
+		}
+		return nil
+	})
+	return out, out != nil
+}
+
+// ResolveNode maps a literal ID or an FQN to a current node ID.
+func (s *Storage) ResolveNode(ref string) (string, bool) {
+	if ref == "" {
+		return "", false
+	}
+	var out string
+	_ = s.view(func(tx *bolt.Tx) error {
+		if n, ok := getNode(tx, ref); ok && n.DeletedAt == nil {
+			out = ref
+			return nil
+		}
+		if id, ok := getIDByFQN(tx, ref); ok {
+			if n, ok := getNode(tx, id); ok && n.DeletedAt == nil {
+				out = id
+			}
+		}
+		return nil
+	})
+	return out, out != ""
+}
+
+// checkFQNFreeTx errors when a live node already holds fqn.
+func (s *Storage) checkFQNFreeTx(tx *bolt.Tx, fqn string) error {
+	id, ok := getIDByFQN(tx, fqn)
+	if !ok {
+		return nil
+	}
+	if n, ok := getNode(tx, id); ok && n.DeletedAt == nil {
+		return fmt.Errorf("duplicate fqn %q (already held by node %s)", fqn, id)
+	}
+	return nil
+}
+
+// getIDByFQN reads the durable name -> node-id index.
+func getIDByFQN(tx *bolt.Tx, fqn string) (string, bool) {
+	raw := tx.Bucket(bkNodesByFQN).Get([]byte(fqn))
+	if raw == nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func (s *Storage) AddNodeWithMeta(label string, props map[string]any, source, transaction string) (string, error) {
+	if s.batchTx != nil {
+		return s.addNodeWithMetaTx(s.batchTx, label, props, source, transaction, "")
+	}
+	var id string
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		var err error
+		id, err = s.addNodeWithMetaTx(tx, label, props, source, transaction, "")
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (s *Storage) addNodeWithMetaTx(tx *bolt.Tx, label string, props map[string]any, source, transaction, fqn string) (string, error) {
 	meta := tx.Bucket(bkMeta)
 	id := fmt.Sprintf("n%d", nextCounter(meta, metaIDSeq))
 	rev := int64(nextCounter(meta, metaRevCounter))
@@ -328,6 +415,7 @@ func (s *Storage) addNodeWithMetaTx(tx *bolt.Tx, label string, props map[string]
 	node := &types.Node{
 		ID:         id,
 		Label:      label,
+		FQN:        fqn,
 		Props:      copyMap(props),
 		Subgraphs:  map[string]*types.Subgraph{},
 		CreatedRev: rev,
@@ -339,6 +427,11 @@ func (s *Storage) addNodeWithMetaTx(tx *bolt.Tx, label string, props map[string]
 	}
 	if err := tx.Bucket(bkNodesByLabel).Put(join(label, id), nil); err != nil {
 		return "", err
+	}
+	if fqn != "" { // version: fqn — durable name -> node-id index
+		if err := tx.Bucket(bkNodesByFQN).Put([]byte(fqn), []byte(id)); err != nil {
+			return "", err
+		}
 	}
 	if err := putSnapshot(tx, id, snap); err != nil {
 		return "", err
@@ -364,11 +457,19 @@ func (s *Storage) AddEdge(from, to, kind string, props map[string]any) error {
 }
 
 func (s *Storage) AddEdgeWithMeta(from, to, kind string, props map[string]any, source, transaction string) error {
+	fromID, fromOk := s.ResolveNode(from)
+	toID, toOk := s.ResolveNode(to)
+	if !fromOk {
+		return fmt.Errorf("source node %q not found (by id or fqn)", from)
+	}
+	if !toOk {
+		return fmt.Errorf("target node %q not found (by id or fqn)", to)
+	}
 	if s.batchTx != nil {
-		return s.addEdgeWithMetaTx(s.batchTx, from, to, kind, props, source, transaction)
+		return s.addEdgeWithMetaTx(s.batchTx, fromID, toID, kind, props, source, transaction)
 	}
 	return s.db.Update(func(tx *bolt.Tx) error {
-		return s.addEdgeWithMetaTx(tx, from, to, kind, props, source, transaction)
+		return s.addEdgeWithMetaTx(tx, fromID, toID, kind, props, source, transaction)
 	})
 }
 
@@ -570,6 +671,12 @@ func (s *Storage) deleteNodeWithMetaTx(tx *bolt.Tx, id, source, transaction stri
 	rev := int64(nextCounter(meta, metaRevCounter))
 	// version: lazy-history — tombstone snapshot to the history bucket only.
 	n.DeletedAt = &now
+	if n.FQN != "" { // version: fqn — free the name for reuse
+		if err := tx.Bucket(bkNodesByFQN).Delete([]byte(n.FQN)); err != nil {
+			return err
+		}
+		n.FQN = ""
+	}
 	if err := putNode(tx, n); err != nil {
 		return err
 	}

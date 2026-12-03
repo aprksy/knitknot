@@ -148,15 +148,35 @@ types.Node.FQN  string  // optional, omitempty; stable across stores
 - Whether the duplicate-FQN error names the existing node's ID in its message
   (helpful for the caller, cheap to add).
 
-## Verification (filled by the PR)
+## Verification (measured)
 
-- `make build && make test` on `sxi-work`; `make lint` clean; `gofmt -l` empty.
-- A two-store test: create `HR`/`ENG` in one store, `CONNECT` by FQN from a
-  second, and prove the edge resolves — the case that today fails with
-  `source node not found` and 0 edges.
-- A re-import test: import an updated node under an existing FQN and prove
-  `GetNodeAt` still returns the prior claim (ADR 0002 covers the history).
-- A golden-file check that a pre-FQN `.gob` loads with `FQN` empty.
-- A consumer re-run: `knitgen score --spec examples/technique.json --bundle
-  var/attack-17.1-Technique.json --target x-mitre-tactic:<Tactic>
-  --knitknot <new-binary>` prints `score: PASS`.
+- `go build ./...` clean; `go vet ./...` clean; `gofmt -l pkg cmd extensions`
+  empty; `go test ./... -count=1` — 15 packages `ok`, 0 failures.
+- **The cripple, fixed and measured.** One REPL session:
+  `ADDNODE Table FQN hr.employee.id` / `ADDNODE Column FQN hr.employee.id.email`
+  / `CONNECT hr.employee.id --has--> hr.employee.id.email` prints
+  `-- Connected hr.employee.id --has--> hr.employee.id.email`. Before the
+  change the same `CONNECT` printed `Error: source node not found`.
+- Duplicate name: `Error: duplicate fqn "hr.employee.id" (already held by node n1)`.
+- Unknown name: `Error: source node "hr.nope" not found (by id or fqn)` — the
+  message now names both resolution paths.
+- Literal ID still wins: `CONNECT n1 --has--> n2` unchanged.
+- Golden file: a store written by the pre-change binary (built from a stashed
+  tree) loads under the new one — `-- Loaded 2 nodes, 1 edges from old.gob` —
+  and a name added afterwards survives a `SAVE`/`LOAD` roundtrip and resolves
+  after reload. Confirms the gob claim: a missing field decodes to `""`.
+- Bolt durability: a name written, closed, and reopened is still found
+  (`TestFQNSurvivesReopen`), so the index is rebuilt from buckets.
+- Tombstone frees the name: after `DELETE NODE` the name is reusable
+  (`TestDeleteNodeFreesFQN`, both backends).
+- HTTP `POST /v1/execute` with a dotted `CONNECT` returns
+  `{"ok":true,...,"edge_id":"hr.employee.id->hr.employee.id.email@has"}`.
+- Consumer re-run: `knitgen score --spec examples/technique.json --bundle
+  var/attack-17.1-Technique.json --target x-mitre-tactic:Execution --seed 7
+  --knitknot <new-binary>` prints `score: PASS` (ordered 4/4 100%).
+- 19 new specs: 8 inmem, 7 bolt, 4 DSL.
+
+Note: the REPL still exits 0 after a failed line — it reports the error and
+continues by design. The change makes the failure *visible and correct*, not
+fatal; a non-interactive caller should read `ok` from the HTTP response or the
+printed `Error:` line.

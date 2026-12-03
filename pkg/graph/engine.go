@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/aprksy/knitknot/pkg/ports/query"
 	"github.com/aprksy/knitknot/pkg/ports/storage"
@@ -40,6 +41,22 @@ func (ge *GraphEngine) WithSubgraph(name string) *GraphEngine {
 // AddNode delegates to storage
 func (ge *GraphEngine) AddNode(label string, props map[string]any) (string, error) {
 	return ge.storage.AddNode(label, props)
+}
+
+// fqnStore is the optional stable-name write path (ADR 0013).
+// Backends that don't implement it reject FQN writes.
+type fqnStore interface {
+	AddNodeFQN(label, fqn string, props map[string]any) (string, error)
+}
+
+// AddNodeFQN adds a node carrying a stable name. It errors when the
+// backend has no FQN support or the name is already held by a live node.
+func (ge *GraphEngine) AddNodeFQN(label, fqn string, props map[string]any) (string, error) {
+	fs, ok := ge.storage.(fqnStore)
+	if !ok {
+		return "", fmt.Errorf("backend does not support fqn")
+	}
+	return fs.AddNodeFQN(label, fqn, props)
 }
 
 // AddEdge delegates to storage
