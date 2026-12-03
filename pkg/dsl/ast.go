@@ -37,6 +37,9 @@ type WriteStatement struct {
 	Op string
 	// ADDNODE
 	Label string
+	// FQN is the optional stable name: ADDNODE <Label> FQN <name>.
+	// Empty means the node is addressable by ID only.
+	FQN string
 	// UPDATE / DELETE target: exactly one of NodeID / Edge is set.
 	NodeID string
 	Edge   *EdgeRef
