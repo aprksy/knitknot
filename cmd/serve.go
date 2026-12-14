@@ -76,15 +76,27 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 
 	addr := serveFlags.addr
-	if host, _, herr := net.SplitHostPort(addr); herr == nil && !isLoopback(host) {
-		fmt.Fprintf(cmd.OutOrStdout(), "WARNING: --addr %q is not loopback and this server has no auth. Anyone who can reach it can rewrite your graph.\n", addr)
+	if warning := loopbackWarning(addr); warning != "" {
+		fmt.Fprint(cmd.OutOrStdout(), warning)
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Serving DSL on http://%s (POST /v1/execute)\n", addr)
 	return http.ListenAndServe(addr, newServeMux(engine))
 }
 
+// loopbackWarning returns the non-loopback warning for addr, or ""
+// when addr is loopback (or unparseable — ListenAndServe reports that).
+func loopbackWarning(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || isLoopback(host) {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: --addr %q is not loopback and this server has no auth. Anyone who can reach it can rewrite your graph.\n", addr)
+}
+
 func isLoopback(host string) bool {
-	if host == "" || host == "localhost" {
+	// An empty host is NOT loopback: net.Listen treats ":8080" as all
+	// interfaces (0.0.0.0 / [::]), so it must warn like 0.0.0.0 does.
+	if host == "localhost" {
 		return true
 	}
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {

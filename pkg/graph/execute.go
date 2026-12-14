@@ -82,10 +82,11 @@ func (ge *GraphEngine) executeWrite(w *dsl.WriteStatement) (*ExecuteResult, erro
 		if e == nil {
 			return nil, fmt.Errorf("CONNECT without an edge spec")
 		}
-		if err := ge.AddEdge(e.From, e.To, e.Rel, props); err != nil {
+		from, to := ge.resolveEdgeEnds(e)
+		if err := ge.AddEdge(from, to, e.Rel, props); err != nil {
 			return nil, err // storage already fails before mutating
 		}
-		return &ExecuteResult{EdgeID: edgeID(e.From, e.To, e.Rel)}, nil
+		return &ExecuteResult{EdgeID: edgeID(from, to, e.Rel)}, nil
 
 	case dsl.WriteUpdate:
 		if w.NodeID != "" {
@@ -106,7 +107,8 @@ func (ge *GraphEngine) executeWrite(w *dsl.WriteStatement) (*ExecuteResult, erro
 		if e == nil {
 			return nil, fmt.Errorf("UPDATE without a node or edge target")
 		}
-		id := edgeID(e.From, e.To, e.Rel)
+		from, to := ge.resolveEdgeEnds(e)
+		id := edgeID(from, to, e.Rel)
 		edge, ok := ge.GetEdge(id)
 		if !ok {
 			return nil, fmt.Errorf("edge not found: %s", id)
@@ -131,16 +133,40 @@ func (ge *GraphEngine) executeWrite(w *dsl.WriteStatement) (*ExecuteResult, erro
 		if e == nil {
 			return nil, fmt.Errorf("DELETE without a node or edge target")
 		}
-		if err := ge.DeleteEdge(e.From, e.To, e.Rel); err != nil {
+		from, to := ge.resolveEdgeEnds(e)
+		if err := ge.DeleteEdge(from, to, e.Rel); err != nil {
 			return nil, err
 		}
-		return &ExecuteResult{EdgeID: edgeID(e.From, e.To, e.Rel)}, nil
+		return &ExecuteResult{EdgeID: edgeID(from, to, e.Rel)}, nil
 
 	case dsl.WriteDefine:
 		ge.RegisterVerb(w.VerbName, types.Verb{TargetLabel: w.TargetLabel, MatchOn: w.MatchOn})
 		return &ExecuteResult{Verb: w.VerbName}, nil
 	}
 	return nil, fmt.Errorf("unknown write statement %q", w.Op)
+}
+
+// nodeResolver is the optional FQN resolution path (ADR 0013); both
+// backends implement it, but it is not part of the storage port.
+type nodeResolver interface {
+	ResolveNode(ref string) (string, bool)
+}
+
+// resolveEdgeEnds maps edge endpoints addressed by FQN to node IDs, so
+// the executor computes the same EdgeID storage does (issue #92).
+// Unresolvable refs pass through unchanged: the storage call then
+// fails before mutating, naming the ref the user actually wrote.
+func (ge *GraphEngine) resolveEdgeEnds(e *dsl.EdgeRef) (from, to string) {
+	return ge.resolveRef(e.From), ge.resolveRef(e.To)
+}
+
+func (ge *GraphEngine) resolveRef(ref string) string {
+	if resolver, ok := ge.storage.(nodeResolver); ok {
+		if id, found := resolver.ResolveNode(ref); found {
+			return id
+		}
+	}
+	return ref
 }
 
 // edgeID mirrors the storage-side edge id format ("from->to@kind").

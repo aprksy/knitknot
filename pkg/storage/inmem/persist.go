@@ -20,20 +20,39 @@ func init() {
 	gob.Register(map[string]interface{}{})
 }
 
-// Save writes the current graph state to disk
+// Save writes the current graph state to disk atomically: the gob is
+// encoded to a temp file in the same directory, fsynced, then renamed
+// over filename. A crash or encode failure mid-save therefore leaves
+// the previous file intact instead of a truncated one (issue #90).
 func (s *Storage) Save(filename string, engine *graph.GraphEngine) (err error) {
-	// Ensure dir exists
-	_ = os.MkdirAll(filepath.Dir(filename), 0755)
+	dir := filepath.Dir(filename)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
 
-	f, err := os.Create(filename)
+	// Preserve the existing file's permissions across the rename;
+	// a brand-new file gets 0644 (CreateTemp alone would leave 0600).
+	perm := os.FileMode(0644)
+	if info, serr := os.Stat(filename); serr == nil {
+		perm = info.Mode().Perm()
+	}
+
+	f, err := os.CreateTemp(dir, "."+filepath.Base(filename)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmpName := f.Name()
+	// On any failure the temp file is removed and filename is untouched;
+	// after a successful rename tmpName no longer exists.
 	defer func() {
-		if cerr := f.Close(); cerr != nil && err == nil {
-			err = cerr
+		_ = f.Close()
+		if err != nil {
+			_ = os.Remove(tmpName)
 		}
 	}()
+	if err := f.Chmod(perm); err != nil {
+		return err
+	}
 
 	saved := &file.SavedGraph{
 		Version: file.CurrentVersion,
@@ -60,8 +79,29 @@ func (s *Storage) Save(filename string, engine *graph.GraphEngine) (err error) {
 		saved.Verbs = engine.Verbs().All()
 	}
 
-	encoder := gob.NewEncoder(f)
-	return encoder.Encode(saved)
+	if err := gob.NewEncoder(f).Encode(saved); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filename); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// syncDir fsyncs a directory so a rename inside it survives a crash.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
 
 // Load populates the storage from a file
