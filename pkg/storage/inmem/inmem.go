@@ -73,7 +73,7 @@ func (s *Storage) GetNodeByFQN(fqn string) (*types.Node, bool) {
 	defer s.mu.RUnlock()
 	for _, n := range s.nodes {
 		if n.FQN == fqn && n.DeletedAt == nil {
-			return cloneNode(n), true
+			return n, true
 		}
 	}
 	return nil, false
@@ -112,14 +112,14 @@ func (s *Storage) addNodeWithMeta(label string, props map[string]any, source, tr
 		ID:         id,
 		Label:      label,
 		FQN:        fqn,
-		Props:      cloneProps(props),
+		Props:      copyMap(props),
 		Subgraphs:  map[string]*types.Subgraph{},
 		CreatedRev: rev,
 		History: []types.Snapshot{{
 			Rev:         rev,
 			EventTime:   now,
 			LogicalTime: now,
-			Props:       cloneProps(props),
+			Props:       copyMap(props),
 			Source:      source,
 			Transaction: tx,
 		}},
@@ -149,11 +149,6 @@ func (s *Storage) addNodeWithMeta(label string, props map[string]any, source, tr
 	return id, nil
 }
 
-// AddToSubgraph records subgraph membership on the stored node. n is
-// typically a read copy (issue #94: reads return deep copies), so the
-// stored node is resolved by n.ID; the caller's copy is mirrored so it
-// reflects the change. A detached n (unknown ID) is mutated in place,
-// preserving the pre-copy behaviour for that case.
 func (s *Storage) AddToSubgraph(n *types.Node, sgName, sgDesc string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,25 +156,12 @@ func (s *Storage) AddToSubgraph(n *types.Node, sgName, sgDesc string) {
 		Name:        sgName,
 		Description: sgDesc,
 	}
-	if stored, ok := s.nodes[n.ID]; ok && stored != n {
-		if stored.Subgraphs == nil {
-			stored.Subgraphs = map[string]*types.Subgraph{}
-		}
-		cp := *subgraph
-		stored.Subgraphs[sgName] = &cp
-	}
-	if n.Subgraphs == nil {
-		n.Subgraphs = map[string]*types.Subgraph{}
-	}
-	n.Subgraphs[sgName] = subgraph
+	n.Subgraphs[subgraph.Name] = subgraph
 }
 
 func (s *Storage) RemoveFromSubgraph(n *types.Node, sgName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if stored, ok := s.nodes[n.ID]; ok && stored != n {
-		delete(stored.Subgraphs, sgName)
-	}
 	delete(n.Subgraphs, sgName)
 }
 
@@ -217,12 +199,12 @@ func (s *Storage) AddEdgeWithMeta(from, to, kind string, props map[string]any, s
 		Rev:         rev,
 		EventTime:   now,
 		LogicalTime: now,
-		Props:       cloneProps(props),
+		Props:       copyMap(props),
 		Source:      source,
 		Transaction: tx,
 	}
 	if exists {
-		edge.Props = cloneProps(props)
+		edge.Props = copyMap(props)
 		edge.DeletedAt = nil
 		edge.History = append(edge.History, snap)
 	} else {
@@ -231,7 +213,7 @@ func (s *Storage) AddEdgeWithMeta(from, to, kind string, props map[string]any, s
 			From:       from,
 			To:         to,
 			Kind:       kind,
-			Props:      cloneProps(props),
+			Props:      copyMap(props),
 			Subgraphs:  map[string]*types.Subgraph{},
 			CreatedRev: rev,
 			History:    []types.Snapshot{snap},
@@ -259,20 +241,14 @@ func (s *Storage) GetNode(id string) (*types.Node, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	n, ok := s.nodes[id]
-	if !ok {
-		return nil, false
-	}
-	return cloneNode(n), true
+	return n, ok
 }
 
 func (s *Storage) GetEdge(id string) (*types.Edge, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	e, ok := s.edges[id]
-	if !ok {
-		return nil, false
-	}
-	return cloneEdge(e), true
+	return e, ok
 }
 
 func (s *Storage) GetAllNodes() []*types.Node {
@@ -283,7 +259,7 @@ func (s *Storage) GetAllNodes() []*types.Node {
 		if n.DeletedAt != nil { // version: live-only enumeration
 			continue
 		}
-		list = append(list, cloneNode(n))
+		list = append(list, n)
 	}
 	return list
 }
@@ -300,7 +276,7 @@ func (s *Storage) GetNodesByLabel(label string) []*types.Node { // perf: index
 		if n.DeletedAt != nil { // version: live-only enumeration
 			continue
 		}
-		list = append(list, cloneNode(n)) // perf: index
+		list = append(list, n) // perf: index
 	} // perf: index
 	return list // perf: index
 } // perf: index
@@ -313,7 +289,7 @@ func (s *Storage) GetAllEdges() []*types.Edge {
 		if e.DeletedAt != nil { // version: edge — live-only enumeration
 			continue
 		}
-		list = append(list, cloneEdge(e))
+		list = append(list, e)
 	}
 	return list
 }
@@ -355,7 +331,7 @@ func liveBucket(bucket map[string]*types.Edge) []*types.Edge {
 		if e.DeletedAt != nil { // version: edge — live-only enumeration
 			continue
 		}
-		list = append(list, cloneEdge(e))
+		list = append(list, e)
 	}
 	return list
 }
@@ -400,12 +376,12 @@ func (s *Storage) UpdateNodeWithMeta(id string, props map[string]any, source, tr
 	}
 
 	rev := int64(s.revCounter.Add(1))
-	node.Props = cloneProps(props)
+	node.Props = copyMap(props)
 	node.History = append(node.History, types.Snapshot{
 		Rev:         rev,
 		EventTime:   now,
 		LogicalTime: now,
-		Props:       cloneProps(props),
+		Props:       copyMap(props),
 		Source:      source,
 		Transaction: tx,
 	})
@@ -443,12 +419,12 @@ func (s *Storage) UpdateEdgeWithMeta(id string, props map[string]any, source, tr
 	}
 
 	rev := int64(s.revCounter.Add(1))
-	edge.Props = cloneProps(props)
+	edge.Props = copyMap(props)
 	edge.History = append(edge.History, types.Snapshot{
 		Rev:         rev,
 		EventTime:   now,
 		LogicalTime: now,
-		Props:       cloneProps(props),
+		Props:       copyMap(props),
 		Source:      source,
 		Transaction: tx,
 	})
@@ -477,7 +453,7 @@ func (s *Storage) findEdges(match func(*types.Edge) bool) []*types.Edge {
 			continue
 		}
 		if match(e) {
-			result = append(result, cloneEdge(e))
+			result = append(result, e)
 		}
 	}
 	return result
@@ -493,7 +469,7 @@ func (s *Storage) GetNodesIn(subgraph string) []*types.Node {
 			continue
 		}
 		if _, exists := n.Subgraphs[subgraph]; exists {
-			result = append(result, cloneNode(n))
+			result = append(result, n)
 		}
 	}
 	return result
@@ -520,16 +496,16 @@ func (s *Storage) GetEdgesIn(subgraph string) []*types.Edge {
 		if fromNodeExists && toNodeExists {
 			// Optionally: ensure edge itself includes subgraph
 			if _, exists := e.Subgraphs[subgraph]; exists {
-				result = append(result, cloneEdge(e))
+				result = append(result, e)
 			} else {
-				// Auto-inherit on a deep copy (issue #94).
-				cp := cloneEdge(e)
-				if cp.Subgraphs == nil {
-					cp.Subgraphs = map[string]*types.Subgraph{}
-				}
-				sgCopy := *sgInstance
-				cp.Subgraphs[subgraph] = &sgCopy
-				result = append(result, cp)
+				// Auto-inherit
+				cp := *e                                                            // fix: H4
+				cp.Subgraphs = make(map[string]*types.Subgraph, len(e.Subgraphs)+1) // fix: H4
+				for k, v := range e.Subgraphs {                                     // fix: H4
+					cp.Subgraphs[k] = v // fix: H4
+				} // fix: H4
+				cp.Subgraphs[subgraph] = sgInstance // fix: H4
+				result = append(result, &cp)
 			}
 		}
 	}
@@ -561,7 +537,7 @@ func (s *Storage) DeleteNodeWithMeta(id, source, transaction string) error {
 		Rev:         rev,
 		EventTime:   now,
 		LogicalTime: now,
-		Props:       cloneProps(n.Props),
+		Props:       copyMap(n.Props),
 		Source:      source,
 		Transaction: tx,
 		Deleted:     true,
@@ -601,7 +577,7 @@ func (s *Storage) DeleteNodeWithMeta(id, source, transaction string) error {
 				Rev:         rev,
 				EventTime:   now,
 				LogicalTime: now,
-				Props:       cloneProps(e.Props),
+				Props:       copyMap(e.Props),
 				Source:      source,
 				Transaction: tx,
 				Deleted:     true,
@@ -654,7 +630,7 @@ func (s *Storage) DeleteEdgeWithMeta(from, to, kind, source, transaction string)
 		Rev:         rev,
 		EventTime:   now,
 		LogicalTime: now,
-		Props:       cloneProps(e.Props),
+		Props:       copyMap(e.Props),
 		Source:      source,
 		Transaction: tx,
 		Deleted:     true,
@@ -699,11 +675,11 @@ func (s *Storage) GetNodeAt(id string, t time.Time) (*types.Node, bool) {
 	if best < 0 || n.History[best].Deleted {
 		return nil, false
 	}
-	cp := cloneNode(n)
-	cp.Props = cloneProps(n.History[best].Props)
+	cp := *n
+	cp.Props = copyMap(n.History[best].Props)
 	cp.DeletedAt = nil
-	cp.History = cloneSnapshots(n.History[:best+1])
-	return cp, true
+	cp.History = append([]types.Snapshot(nil), n.History[:best+1]...)
+	return &cp, true
 }
 
 // GetNodeHistory returns the node's full history, newest-last.
@@ -714,7 +690,7 @@ func (s *Storage) GetNodeHistory(id string) []types.Snapshot {
 	if !ok {
 		return nil
 	}
-	return cloneSnapshots(n.History)
+	return append([]types.Snapshot(nil), n.History...)
 }
 
 // version: edge — temporal reads for edges, mirroring GetNodeAt/GetNodeHistory.
@@ -740,11 +716,11 @@ func (s *Storage) GetEdgeAt(id string, t time.Time) (*types.Edge, bool) {
 	if best < 0 || e.History[best].Deleted {
 		return nil, false
 	}
-	cp := cloneEdge(e)
-	cp.Props = cloneProps(e.History[best].Props)
+	cp := *e
+	cp.Props = copyMap(e.History[best].Props)
 	cp.DeletedAt = nil
-	cp.History = cloneSnapshots(e.History[:best+1])
-	return cp, true
+	cp.History = append([]types.Snapshot(nil), e.History[:best+1]...)
+	return &cp, true
 }
 
 // GetEdgeHistory returns the edge's full history, newest-last.
@@ -755,7 +731,7 @@ func (s *Storage) GetEdgeHistory(id string) []types.Snapshot {
 	if !ok {
 		return nil
 	}
-	return cloneSnapshots(e.History)
+	return append([]types.Snapshot(nil), e.History...)
 }
 
 // GetEvents returns events in [fromRev, toRev] inclusive, Rev ascending.
@@ -773,7 +749,7 @@ func (s *Storage) GetEvents(fromRev, toRev int64) []types.Event {
 			out = append(out, e)
 		}
 	}
-	return cloneEvents(out)
+	return out
 }
 
 // GetEventsByTransaction returns events sharing a transaction ID, Rev order.
@@ -786,7 +762,7 @@ func (s *Storage) GetEventsByTransaction(txID string) []types.Event {
 			out = append(out, e)
 		}
 	}
-	return cloneEvents(out)
+	return out
 }
 
 // EventsTouching returns events for one element ID, Rev order.
@@ -799,10 +775,21 @@ func (s *Storage) EventsTouching(elementID string) []types.Event {
 			out = append(out, e)
 		}
 	}
-	return cloneEvents(out)
+	return out
 }
 
 // Helpers
+func copyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
 // version: clock — injectable in production via now field; defaults to time.Now.
 func (s *Storage) clock() time.Time {
 	if s.now != nil {
