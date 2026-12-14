@@ -113,7 +113,7 @@ func (s *Storage) Load(filename string, engine *graph.GraphEngine) (err error) {
 				Rev:         1,
 				LogicalTime: time.Time{},
 				EventTime:   time.Time{},
-				Props:       copyMap(n.Props),
+				Props:       cloneProps(n.Props),
 				Source:      "legacy",
 			}}
 			n.CreatedRev = 1
@@ -132,7 +132,7 @@ func (s *Storage) Load(filename string, engine *graph.GraphEngine) (err error) {
 				Rev:         1,
 				LogicalTime: time.Time{},
 				EventTime:   time.Time{},
-				Props:       copyMap(e.Props),
+				Props:       cloneProps(e.Props),
 				Source:      "legacy",
 			}}
 			e.CreatedRev = 1

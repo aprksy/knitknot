@@ -2,7 +2,16 @@ package storage
 
 import "github.com/aprksy/knitknot/pkg/ports/types"
 
-// StorageEngine handles persistence of nodes/edges
+// StorageEngine handles persistence of nodes/edges.
+//
+// Copy contract (issue #94): values crossing this boundary are copies.
+// Reads return deep copies — Props (including nested maps/slices),
+// History snapshots, and Subgraphs — that the caller may mutate
+// freely without affecting stored state or racing other goroutines.
+// Writes store deep copies of the props they are given, so later
+// caller mutation cannot reach stored state either. Both backends
+// honour this: bolt by decoding fresh values per read, inmem by
+// cloning.
 type StorageEngine interface {
 	AddNode(label string, props map[string]any) (string, error)
 	AddEdge(from, to, kind string, props map[string]any) error
