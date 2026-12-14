@@ -480,11 +480,18 @@ func (s *Storage) addEdgeWithMetaTx(tx *bolt.Tx, from, to, kind string, props ma
 	if _, ok := getNode(tx, to); !ok {
 		return errors.New("target node not found")
 	}
+	id := fmt.Sprintf("%s->%s@%s", from, to, kind)
+	// ADR 0014: a live duplicate is an error and changes nothing — no
+	// overwrite, no snapshot, no event, no rev burned. A tombstoned
+	// edge resurrects (DeletedAt cleared below) with history preserved.
+	existing, exists := getEdge(tx, id)
+	if exists && existing.DeletedAt == nil {
+		return fmt.Errorf("%w: %s", storage.ErrEdgeExists, id)
+	}
 	meta := tx.Bucket(bkMeta)
 	rev := int64(nextCounter(meta, metaRevCounter))
 	now := s.clock()
 	txID := ensureTx(transaction)
-	id := fmt.Sprintf("%s->%s@%s", from, to, kind)
 	snap := types.Snapshot{
 		Rev:         rev,
 		EventTime:   now,
@@ -502,6 +509,12 @@ func (s *Storage) addEdgeWithMetaTx(tx *bolt.Tx, from, to, kind string, props ma
 		Subgraphs:  map[string]*types.Subgraph{},
 		CreatedRev: rev,
 		// version: lazy-history — no inline History (ADR 0012 part A).
+	}
+	if exists {
+		// Resurrection: keep the original creation rev and subgraph
+		// membership; DeletedAt stays nil on the fresh value.
+		edge.CreatedRev = existing.CreatedRev
+		edge.Subgraphs = existing.Subgraphs
 	}
 	if err := putEdge(tx, edge); err != nil {
 		return err

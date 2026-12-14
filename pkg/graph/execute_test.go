@@ -5,10 +5,14 @@ package graph_test
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/aprksy/knitknot/pkg/dsl"
 	"github.com/aprksy/knitknot/pkg/graph"
+	"github.com/aprksy/knitknot/pkg/ports/storage"
+	"github.com/aprksy/knitknot/pkg/storage/bolt"
 	"github.com/aprksy/knitknot/pkg/storage/inmem"
 )
 
@@ -156,5 +160,87 @@ func TestExecuteNilProgram(t *testing.T) {
 	ge := newEngine(t)
 	if _, err := ge.Execute(context.Background(), nil); err == nil {
 		t.Fatal("nil program must error")
+	}
+}
+
+// Issue #92: edge endpoints addressed by FQN must resolve to node IDs
+// in the executor, so CONNECT returns the EdgeID storage actually
+// wrote and UPDATE/DELETE EDGE by FQN find the edge.
+func TestExecuteEdgeByFQN(t *testing.T) {
+	ge := newEngine(t)
+	idA := mustExecute(t, ge, "ADDNODE Table FQN hr.employee name=employee").NodeID
+	idB := mustExecute(t, ge, "ADDNODE Table FQN hr.department name=department").NodeID
+	wantID := idA + "->" + idB + "@derived_from"
+
+	res := mustExecute(t, ge, "CONNECT hr.employee --derived_from--> hr.department")
+	if res.EdgeID != wantID {
+		t.Fatalf("CONNECT by FQN EdgeID = %q, want %q", res.EdgeID, wantID)
+	}
+	if _, ok := ge.GetEdge(res.EdgeID); !ok {
+		t.Fatalf("edge %q not found after CONNECT by FQN", res.EdgeID)
+	}
+
+	res = mustExecute(t, ge, "UPDATE EDGE hr.employee --derived_from--> hr.department since=2020")
+	if res.EdgeID != wantID {
+		t.Fatalf("UPDATE EDGE by FQN EdgeID = %q, want %q", res.EdgeID, wantID)
+	}
+	edge, ok := ge.GetEdge(wantID)
+	if !ok || edge.Props["since"] != 2020 {
+		t.Fatalf("edge after UPDATE by FQN: ok=%v props=%#v", ok, edge.Props)
+	}
+
+	res = mustExecute(t, ge, "DELETE EDGE hr.employee --derived_from--> hr.department")
+	if res.EdgeID != wantID {
+		t.Fatalf("DELETE EDGE by FQN EdgeID = %q, want %q", res.EdgeID, wantID)
+	}
+	if _, err := ge.Execute(context.Background(),
+		mustProgram(t, "DELETE EDGE hr.employee --derived_from--> hr.department")); err == nil {
+		t.Fatal("second DELETE EDGE by FQN must fail (already deleted)")
+	}
+}
+
+// Same FQN addressing on the bolt backend: resolution goes through the
+// optional ResolveNode interface, which both backends implement.
+func TestExecuteEdgeByFQNBolt(t *testing.T) {
+	store, err := bolt.Open(filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatalf("bolt.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	ge := graph.NewGraphEngine(store)
+
+	idA := mustExecute(t, ge, "ADDNODE Table FQN hr.employee name=employee").NodeID
+	idB := mustExecute(t, ge, "ADDNODE Table FQN hr.department name=department").NodeID
+	wantID := idA + "->" + idB + "@derived_from"
+
+	res := mustExecute(t, ge, "CONNECT hr.employee --derived_from--> hr.department")
+	if res.EdgeID != wantID {
+		t.Fatalf("bolt CONNECT by FQN EdgeID = %q, want %q", res.EdgeID, wantID)
+	}
+	if _, ok := ge.GetEdge(res.EdgeID); !ok {
+		t.Fatalf("bolt edge %q not found after CONNECT by FQN", res.EdgeID)
+	}
+	res = mustExecute(t, ge, "DELETE EDGE hr.employee --derived_from--> hr.department")
+	if res.EdgeID != wantID {
+		t.Fatalf("bolt DELETE EDGE by FQN EdgeID = %q, want %q", res.EdgeID, wantID)
+	}
+}
+
+// ADR 0014: a duplicate CONNECT errors and leaves the edge untouched.
+func TestExecuteDuplicateConnectErrors(t *testing.T) {
+	ge := newEngine(t)
+	idA := mustExecute(t, ge, "ADDNODE Person name=Alice").NodeID
+	idB := mustExecute(t, ge, "ADDNODE Person name=Bob").NodeID
+	mustExecute(t, ge, "CONNECT "+idA+" --knows weight=1--> "+idB)
+	_, err := ge.Execute(context.Background(), mustProgram(t, "CONNECT "+idA+" --knows weight=9--> "+idB))
+	if !errors.Is(err, storage.ErrEdgeExists) {
+		t.Fatalf("duplicate CONNECT err = %v, want ErrEdgeExists", err)
+	}
+	e, ok := ge.GetEdge(idA + "->" + idB + "@knows")
+	if !ok {
+		t.Fatal("edge gone after duplicate CONNECT")
+	}
+	if len(e.History) != 1 {
+		t.Fatalf("history len = %d, want 1 (no fabricated snapshot)", len(e.History))
 	}
 }
