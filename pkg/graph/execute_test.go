@@ -5,10 +5,12 @@ package graph_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/aprksy/knitknot/pkg/dsl"
 	"github.com/aprksy/knitknot/pkg/graph"
+	"github.com/aprksy/knitknot/pkg/ports/storage"
 	"github.com/aprksy/knitknot/pkg/storage/inmem"
 )
 
@@ -156,5 +158,24 @@ func TestExecuteNilProgram(t *testing.T) {
 	ge := newEngine(t)
 	if _, err := ge.Execute(context.Background(), nil); err == nil {
 		t.Fatal("nil program must error")
+	}
+}
+
+// ADR 0014: a duplicate CONNECT errors and leaves the edge untouched.
+func TestExecuteDuplicateConnectErrors(t *testing.T) {
+	ge := newEngine(t)
+	idA := mustExecute(t, ge, "ADDNODE Person name=Alice").NodeID
+	idB := mustExecute(t, ge, "ADDNODE Person name=Bob").NodeID
+	mustExecute(t, ge, "CONNECT "+idA+" --knows weight=1--> "+idB)
+	_, err := ge.Execute(context.Background(), mustProgram(t, "CONNECT "+idA+" --knows weight=9--> "+idB))
+	if !errors.Is(err, storage.ErrEdgeExists) {
+		t.Fatalf("duplicate CONNECT err = %v, want ErrEdgeExists", err)
+	}
+	e, ok := ge.GetEdge(idA + "->" + idB + "@knows")
+	if !ok {
+		t.Fatal("edge gone after duplicate CONNECT")
+	}
+	if len(e.History) != 1 {
+		t.Fatalf("history len = %d, want 1 (no fabricated snapshot)", len(e.History))
 	}
 }

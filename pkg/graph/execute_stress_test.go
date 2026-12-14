@@ -64,8 +64,8 @@ func TestExecuteStressWriteThroughput(t *testing.T) {
 	nodeDur := time.Since(t0)
 
 	// Edges: know-for-each-person (10K unique pairs), then
-	// has_skill/works_at (10K more, unique pairs per phase — storage
-	// overwrites duplicate from->to@kind ids silently, so no repeats).
+	// has_skill/works_at (10K more, unique pairs per phase — a duplicate
+	// from->to@kind triple is an error since ADR 0014, so no repeats).
 	t0 = time.Now()
 	for e := 0; e < stressEdges; e++ {
 		src := personIDs[e%stressNodes]
