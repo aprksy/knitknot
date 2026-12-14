@@ -135,13 +135,15 @@ var _ = Describe("In-Memory Storage CRUD", func() {
 		})
 
 		It("should update edge properties", func() {
-			// Since we don't have UpdateEdge yet, simulate direct access
-			// Or add method later
+			// Reads return deep copies (issue #94): mutating a returned
+			// edge must not change stored state — UpdateEdge is the
+			// write path.
 			edge, ok := storage.GetEdge(edgeID)
 			Expect(ok).To(BeTrue())
+			edge.Props["level"] = 99
 
-			edge.Props["level"] = 5
-			edge.Props["verified"] = true
+			err := storage.UpdateEdge(edgeID, map[string]any{"level": 5, "verified": true})
+			Expect(err).NotTo(HaveOccurred())
 
 			// Re-fetch
 			edges := storage.GetEdgesFrom(fromID)

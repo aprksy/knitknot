@@ -62,7 +62,8 @@ func (im *MemoryImporter) Import(ctx context.Context, ic extension.ImportContext
 			}
 		}
 	}
-	pass2 := func() error {
+	// Inside a batch, pass 2 runs against the BatchTx handle (issue #93).
+	pass2 := func(s storage.StorageEngine) error {
 		ids := make(map[string]string, len(b.Nodes))
 		for i, n := range b.Nodes {
 			if i%64 == 0 {
@@ -125,17 +126,11 @@ func (im *MemoryImporter) Import(ctx context.Context, ic extension.ImportContext
 		}
 		return nil
 	}
-	if bs, ok := s.(batchStore); ok {
-		return pass2Batch(bs, pass2)
+	if bs, ok := s.(storage.Batcher); ok {
+		return bs.Batch(func(tx storage.BatchTx) error { return pass2(tx) })
 	}
-	return pass2()
+	return pass2(s)
 }
-
-type batchStore interface {
-	Batch(fn func() error) error
-}
-
-func pass2Batch(bs batchStore, fn func() error) error { return bs.Batch(fn) }
 
 // metaStore is the optional versioning write path carrying source/transaction.
 type metaStore interface {
