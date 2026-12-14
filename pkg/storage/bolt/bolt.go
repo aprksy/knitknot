@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,28 +57,50 @@ var (
 )
 
 type Storage struct {
-	db      *bolt.DB
-	now     func() time.Time
-	batchTx *bolt.Tx
+	db  *bolt.DB
+	now func() time.Time
+	// writeMu separates Batch from single writes (issue #93): Batch
+	// holds the write lock for its whole transaction; single writes
+	// hold the read lock (many may proceed, bbolt serialises them).
+	// Both sides TryLock, so contention is a clear
+	// storage.ErrBatchInProgress instead of a race on an ambient
+	// transaction pointer or a deadlock on bbolt's writer lock.
+	writeMu sync.RWMutex
 }
 
-// Batch runs fn inside a single read-write transaction. Writes issued via
-// the Storage methods inside fn reuse the open transaction instead of
-// opening one per call; reads serve from it via view.
-func (s *Storage) Batch(fn func() error) error {
+var _ storage.Batcher = (*Storage)(nil)
+
+// Batch runs fn inside a single read-write transaction, passing it a
+// BatchTx handle bound to that transaction. All reads and writes
+// inside fn must go through the handle: Storage write methods called
+// while a batch is open fail with storage.ErrBatchInProgress, and a
+// nested or concurrent Batch is rejected the same way. Storage reads
+// remain available during a batch and see the last committed snapshot
+// (bbolt MVCC), not the batch's uncommitted state.
+func (s *Storage) Batch(fn func(tx storage.BatchTx) error) error {
+	if !s.writeMu.TryLock() {
+		return storage.ErrBatchInProgress
+	}
+	defer s.writeMu.Unlock()
 	return s.db.Update(func(tx *bolt.Tx) error {
-		s.batchTx = tx
-		defer func() { s.batchTx = nil }()
-		return fn()
+		bt := &batchTx{s: s, tx: tx}
+		defer func() { bt.done = true }()
+		return fn(bt)
 	})
 }
 
-// view runs fn on the open batch transaction when in batch mode,
-// otherwise on a fresh read transaction.
-func (s *Storage) view(fn func(tx *bolt.Tx) error) error {
-	if s.batchTx != nil {
-		return fn(s.batchTx)
+// writeTx runs one single-statement write transaction, rejecting the
+// call while a Batch holds the write lock.
+func (s *Storage) writeTx(fn func(tx *bolt.Tx) error) error {
+	if !s.writeMu.TryRLock() {
+		return storage.ErrBatchInProgress
 	}
+	defer s.writeMu.RUnlock()
+	return s.db.Update(fn)
+}
+
+// view runs fn on a fresh read transaction (committed snapshot).
+func (s *Storage) view(fn func(tx *bolt.Tx) error) error {
 	return s.db.View(fn)
 }
 
@@ -307,12 +330,9 @@ func (s *Storage) AddNodeFQNWithMeta(label, fqn string, props map[string]any, so
 		return "", errors.New("fqn must not be empty")
 	}
 	var id string
-	err := s.db.Update(func(tx *bolt.Tx) error {
-		if err := s.checkFQNFreeTx(tx, fqn); err != nil {
-			return err
-		}
+	err := s.writeTx(func(tx *bolt.Tx) error {
 		var err error
-		id, err = s.addNodeWithMetaTx(tx, label, props, source, transaction, fqn)
+		id, err = s.addNodeFQNWithMetaTx(tx, label, fqn, props, source, transaction)
 		return err
 	})
 	if err != nil {
@@ -321,44 +341,36 @@ func (s *Storage) AddNodeFQNWithMeta(label, fqn string, props map[string]any, so
 	return id, nil
 }
 
+func (s *Storage) addNodeFQNWithMetaTx(tx *bolt.Tx, label, fqn string, props map[string]any, source, transaction string) (string, error) {
+	if fqn == "" {
+		return "", errors.New("fqn must not be empty")
+	}
+	if err := s.checkFQNFreeTx(tx, fqn); err != nil {
+		return "", err
+	}
+	return s.addNodeWithMetaTx(tx, label, props, source, transaction, fqn)
+}
+
 // GetNodeByFQN returns the live node carrying fqn.
 func (s *Storage) GetNodeByFQN(fqn string) (*types.Node, bool) {
-	if fqn == "" {
-		return nil, false
-	}
 	var out *types.Node
+	var ok bool
 	_ = s.view(func(tx *bolt.Tx) error {
-		id, ok := getIDByFQN(tx, fqn)
-		if !ok {
-			return nil
-		}
-		if n, ok := getNode(tx, id); ok && n.DeletedAt == nil {
-			out = n
-		}
+		out, ok = getNodeByFQNTx(tx, fqn)
 		return nil
 	})
-	return out, out != nil
+	return out, ok
 }
 
 // ResolveNode maps a literal ID or an FQN to a current node ID.
 func (s *Storage) ResolveNode(ref string) (string, bool) {
-	if ref == "" {
-		return "", false
-	}
 	var out string
+	var ok bool
 	_ = s.view(func(tx *bolt.Tx) error {
-		if n, ok := getNode(tx, ref); ok && n.DeletedAt == nil {
-			out = ref
-			return nil
-		}
-		if id, ok := getIDByFQN(tx, ref); ok {
-			if n, ok := getNode(tx, id); ok && n.DeletedAt == nil {
-				out = id
-			}
-		}
+		out, ok = resolveNodeTx(tx, ref)
 		return nil
 	})
-	return out, out != ""
+	return out, ok
 }
 
 // checkFQNFreeTx errors when a live node already holds fqn.
@@ -383,11 +395,8 @@ func getIDByFQN(tx *bolt.Tx, fqn string) (string, bool) {
 }
 
 func (s *Storage) AddNodeWithMeta(label string, props map[string]any, source, transaction string) (string, error) {
-	if s.batchTx != nil {
-		return s.addNodeWithMetaTx(s.batchTx, label, props, source, transaction, "")
-	}
 	var id string
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.writeTx(func(tx *bolt.Tx) error {
 		var err error
 		id, err = s.addNodeWithMetaTx(tx, label, props, source, transaction, "")
 		return err
@@ -465,10 +474,7 @@ func (s *Storage) AddEdgeWithMeta(from, to, kind string, props map[string]any, s
 	if !toOk {
 		return fmt.Errorf("target node %q not found (looked up by id, then by fqn)", to)
 	}
-	if s.batchTx != nil {
-		return s.addEdgeWithMetaTx(s.batchTx, fromID, toID, kind, props, source, transaction)
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.writeTx(func(tx *bolt.Tx) error {
 		return s.addEdgeWithMetaTx(tx, fromID, toID, kind, props, source, transaction)
 	})
 }
@@ -541,10 +547,7 @@ func (s *Storage) UpdateNode(id string, props map[string]any) error {
 }
 
 func (s *Storage) UpdateNodeWithMeta(id string, props map[string]any, source, transaction string) error {
-	if s.batchTx != nil {
-		return s.updateNodeWithMetaTx(s.batchTx, id, props, source, transaction)
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.writeTx(func(tx *bolt.Tx) error {
 		return s.updateNodeWithMetaTx(tx, id, props, source, transaction)
 	})
 }
@@ -594,10 +597,7 @@ func (s *Storage) UpdateEdge(id string, props map[string]any) error {
 }
 
 func (s *Storage) UpdateEdgeWithMeta(id string, props map[string]any, source, transaction string) error {
-	if s.batchTx != nil {
-		return s.updateEdgeWithMetaTx(s.batchTx, id, props, source, transaction)
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.writeTx(func(tx *bolt.Tx) error {
 		return s.updateEdgeWithMetaTx(tx, id, props, source, transaction)
 	})
 }
@@ -649,10 +649,7 @@ func (s *Storage) DeleteNode(id string) error {
 }
 
 func (s *Storage) DeleteNodeWithMeta(id, source, transaction string) error {
-	if s.batchTx != nil {
-		return s.deleteNodeWithMetaTx(s.batchTx, id, source, transaction)
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.writeTx(func(tx *bolt.Tx) error {
 		return s.deleteNodeWithMetaTx(tx, id, source, transaction)
 	})
 }
@@ -764,10 +761,7 @@ func (s *Storage) DeleteEdge(from, to, kind string) error {
 
 func (s *Storage) DeleteEdgeWithMeta(from, to, kind, source, transaction string) error {
 	id := fmt.Sprintf("%s->%s@%s", from, to, kind)
-	if s.batchTx != nil {
-		return s.deleteEdgeWithMetaTx(s.batchTx, id, source, transaction)
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.writeTx(func(tx *bolt.Tx) error {
 		return s.deleteEdgeWithMetaTx(tx, id, source, transaction)
 	})
 }
@@ -816,10 +810,7 @@ func (s *Storage) deleteEdgeWithMetaTx(tx *bolt.Tx, id, source, transaction stri
 
 // AddToSubgraph / RemoveFromSubgraph mirror the inmem helpers (load-modify-store).
 func (s *Storage) AddToSubgraph(nodeID, sgName, sgDesc string) error {
-	if s.batchTx != nil {
-		return s.addToSubgraphTx(s.batchTx, nodeID, sgName, sgDesc)
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.writeTx(func(tx *bolt.Tx) error {
 		return s.addToSubgraphTx(tx, nodeID, sgName, sgDesc)
 	})
 }
@@ -837,10 +828,7 @@ func (s *Storage) addToSubgraphTx(tx *bolt.Tx, nodeID, sgName, sgDesc string) er
 }
 
 func (s *Storage) RemoveFromSubgraph(nodeID, sgName string) error {
-	if s.batchTx != nil {
-		return s.removeFromSubgraphTx(s.batchTx, nodeID, sgName)
-	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.writeTx(func(tx *bolt.Tx) error {
 		return s.removeFromSubgraphTx(tx, nodeID, sgName)
 	})
 }
@@ -858,41 +846,28 @@ func (s *Storage) removeFromSubgraphTx(tx *bolt.Tx, nodeID, sgName string) error
 
 func (s *Storage) GetNode(id string) (*types.Node, bool) {
 	var n *types.Node
+	var ok bool
 	_ = s.view(func(tx *bolt.Tx) error {
-		var ok bool
 		n, ok = getNode(tx, id)
-		if !ok {
-			n = nil
-		}
 		return nil
 	})
-	return n, n != nil
+	return n, ok
 }
 
 func (s *Storage) GetEdge(id string) (*types.Edge, bool) {
 	var e *types.Edge
+	var ok bool
 	_ = s.view(func(tx *bolt.Tx) error {
-		var ok bool
 		e, ok = getEdge(tx, id)
-		if !ok {
-			e = nil
-		}
 		return nil
 	})
-	return e, e != nil
+	return e, ok
 }
 
 func (s *Storage) GetAllNodes() []*types.Node {
 	var out []*types.Node
 	_ = s.view(func(tx *bolt.Tx) error {
-		c := tx.Bucket(bkNodes).Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			n, err := decodeNode(v)
-			if err != nil || n.DeletedAt != nil {
-				continue
-			}
-			out = append(out, n)
-		}
+		out = getAllNodesTx(tx)
 		return nil
 	})
 	return out
@@ -901,14 +876,7 @@ func (s *Storage) GetAllNodes() []*types.Node {
 func (s *Storage) GetAllEdges() []*types.Edge {
 	var out []*types.Edge
 	_ = s.view(func(tx *bolt.Tx) error {
-		c := tx.Bucket(bkEdges).Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			e, err := decodeEdge(v)
-			if err != nil || e.DeletedAt != nil {
-				continue
-			}
-			out = append(out, e)
-		}
+		out = getAllEdgesTx(tx)
 		return nil
 	})
 	return out
@@ -933,15 +901,7 @@ func scanEdges(tx *bolt.Tx, bucket []byte, prefix string) []*types.Edge {
 func (s *Storage) GetNodesByLabel(label string) []*types.Node {
 	out := []*types.Node{}
 	_ = s.view(func(tx *bolt.Tx) error {
-		p := prefixKey(label)
-		c := tx.Bucket(bkNodesByLabel).Cursor()
-		for k, _ := c.Seek(p); k != nil && bytes.HasPrefix(k, p); k, _ = c.Next() {
-			n, ok := getNode(tx, string(k[len(p):]))
-			if !ok || n.DeletedAt != nil {
-				continue
-			}
-			out = append(out, n)
-		}
+		out = getNodesByLabelTx(tx, label)
 		return nil
 	})
 	return out
@@ -977,16 +937,7 @@ func (s *Storage) GetEdgesByKind(kind string) []*types.Edge {
 func (s *Storage) GetNodesIn(subgraph string) []*types.Node {
 	var out []*types.Node
 	_ = s.view(func(tx *bolt.Tx) error {
-		c := tx.Bucket(bkNodes).Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			n, err := decodeNode(v)
-			if err != nil || n.DeletedAt != nil {
-				continue
-			}
-			if _, ok := n.Subgraphs[subgraph]; ok {
-				out = append(out, n)
-			}
-		}
+		out = getNodesInTx(tx, subgraph)
 		return nil
 	})
 	return out
@@ -995,35 +946,7 @@ func (s *Storage) GetNodesIn(subgraph string) []*types.Node {
 func (s *Storage) GetEdgesIn(subgraph string) []*types.Edge {
 	var out []*types.Edge
 	_ = s.view(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bkEdges)
-		c := b.Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			e, err := decodeEdge(v)
-			if err != nil || e.DeletedAt != nil {
-				continue
-			}
-			fromNode, ok1 := getNode(tx, e.From)
-			toNode, ok2 := getNode(tx, e.To)
-			if !ok1 || !ok2 {
-				continue
-			}
-			sg, fromIn := fromNode.Subgraphs[subgraph]
-			_, toIn := toNode.Subgraphs[subgraph]
-			if !(fromIn && toIn) {
-				continue
-			}
-			if _, ok := e.Subgraphs[subgraph]; ok {
-				out = append(out, e)
-			} else {
-				cp := *e // auto-inherit, mirroring inmem
-				cp.Subgraphs = make(map[string]*types.Subgraph, len(e.Subgraphs)+1)
-				for sk, sv := range e.Subgraphs {
-					cp.Subgraphs[sk] = sv
-				}
-				cp.Subgraphs[subgraph] = sg
-				out = append(out, &cp)
-			}
-		}
+		out = getEdgesInTx(tx, subgraph)
 		return nil
 	})
 	return out
@@ -1058,33 +981,13 @@ func historyBefore(tx *bolt.Tx, id string, maxRev int64) []types.Snapshot {
 }
 
 func (s *Storage) GetNodeAt(id string, t time.Time) (*types.Node, bool) {
-	if t.IsZero() {
-		return nil, false
-	}
 	var out *types.Node
+	var ok bool
 	_ = s.view(func(tx *bolt.Tx) error {
-		n, ok := getNode(tx, id)
-		if !ok {
-			return nil
-		}
-		snaps := historyBefore(tx, id, 0)
-		best := -1
-		for i, snap := range snaps {
-			if !snap.EventTime.After(t) {
-				best = i
-			}
-		}
-		if best < 0 || snaps[best].Deleted {
-			return nil
-		}
-		cp := *n
-		cp.Props = copyMap(snaps[best].Props)
-		cp.DeletedAt = nil
-		cp.History = append([]types.Snapshot(nil), snaps[:best+1]...)
-		out = &cp
+		out, ok = getNodeAtTx(tx, id, t)
 		return nil
 	})
-	return out, out != nil
+	return out, ok
 }
 
 func (s *Storage) GetNodeHistory(id string) []types.Snapshot {
@@ -1100,33 +1003,13 @@ func (s *Storage) GetNodeHistory(id string) []types.Snapshot {
 }
 
 func (s *Storage) GetEdgeAt(id string, t time.Time) (*types.Edge, bool) {
-	if t.IsZero() {
-		return nil, false
-	}
 	var out *types.Edge
+	var ok bool
 	_ = s.view(func(tx *bolt.Tx) error {
-		e, ok := getEdge(tx, id)
-		if !ok {
-			return nil
-		}
-		snaps := historyBefore(tx, id, 0)
-		best := -1
-		for i, snap := range snaps {
-			if !snap.EventTime.After(t) {
-				best = i
-			}
-		}
-		if best < 0 || snaps[best].Deleted {
-			return nil
-		}
-		cp := *e
-		cp.Props = copyMap(snaps[best].Props)
-		cp.DeletedAt = nil
-		cp.History = append([]types.Snapshot(nil), snaps[:best+1]...)
-		out = &cp
+		out, ok = getEdgeAtTx(tx, id, t)
 		return nil
 	})
-	return out, out != nil
+	return out, ok
 }
 
 func (s *Storage) GetEdgeHistory(id string) []types.Snapshot {
@@ -1144,18 +1027,7 @@ func (s *Storage) GetEdgeHistory(id string) []types.Snapshot {
 func (s *Storage) GetEvents(fromRev, toRev int64) []types.Event {
 	var out []types.Event
 	_ = s.view(func(tx *bolt.Tx) error {
-		hi := toRev
-		if hi == 0 {
-			hi = int64(getCounter(tx.Bucket(bkMeta), metaRevCounter))
-		}
-		c := tx.Bucket(bkEvents).Cursor()
-		for k, v := c.Seek(revKey(fromRev)); k != nil && revFromKey(k) <= hi; k, v = c.Next() {
-			ev, err := decodeEvent(v)
-			if err != nil {
-				continue
-			}
-			out = append(out, ev)
-		}
+		out = getEventsTx(tx, fromRev, toRev)
 		return nil
 	})
 	return out
@@ -1164,16 +1036,7 @@ func (s *Storage) GetEvents(fromRev, toRev int64) []types.Event {
 func scanEvents(s *Storage, match func(*types.Event) bool) []types.Event {
 	var out []types.Event
 	_ = s.view(func(tx *bolt.Tx) error {
-		c := tx.Bucket(bkEvents).Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			ev, err := decodeEvent(v)
-			if err != nil {
-				continue
-			}
-			if match(&ev) {
-				out = append(out, ev)
-			}
-		}
+		out = scanEventsTx(tx, match)
 		return nil
 	})
 	return out

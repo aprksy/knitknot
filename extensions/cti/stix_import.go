@@ -94,17 +94,20 @@ func (im *STIXImporter) Import(ctx context.Context, ic extension.ImportContext, 
 	} // ext: cti-import
 
 	// Pass 2: upsert nodes, then relationships, both read back as streams.
-	pass2 := func() error { // ext: cti-import
+	// Inside a batch, pass 2 runs against the BatchTx handle so its
+	// reads see uncommitted writes and everything commits together
+	// (issue #93); backends without Batch run it statement by statement.
+	pass2 := func(s storage.StorageEngine) error { // ext: cti-import
 		if err := im.upsertNodes(ctx, ic, s, idx, nodes); err != nil { // ext: cti-import
 			return err // ext: cti-import
 		} // ext: cti-import
 		return im.upsertRels(ctx, ic, s, idx, rels) // ext: cti-import
 	} // ext: cti-import
-	if bs, ok := s.(batchStore); ok { // ext: cti-import
-		if err := bs.Batch(pass2); err != nil { // ext: cti-import
+	if bs, ok := s.(storage.Batcher); ok { // ext: cti-import
+		if err := bs.Batch(func(tx storage.BatchTx) error { return pass2(tx) }); err != nil { // ext: cti-import
 			return err // ext: cti-import
 		} // ext: cti-import
-	} else if err := pass2(); err != nil { // ext: cti-import
+	} else if err := pass2(s); err != nil { // ext: cti-import
 		return err // ext: cti-import
 	} // ext: cti-import
 
@@ -586,10 +589,6 @@ func graphProps(obj stix2.STIXObject, source string) (map[string]any, error) { /
 	props[SourceFeed] = source                                // ext: cti-import // ext: source-feed
 	props[ImportedAt] = time.Now().UTC().Format(time.RFC3339) // ext: cti-import
 	return props, nil                                         // ext: cti-import
-} // ext: cti-import
-
-type batchStore interface { // ext: cti-import
-	Batch(fn func() error) error // ext: cti-import
 } // ext: cti-import
 
 // metaStore is the optional versioning write path carrying source/transaction.
