@@ -88,3 +88,36 @@ func TestServeDefineReturnsVerb(t *testing.T) {
 		t.Fatalf("DEFINE: code=%d out=%+v", code, out)
 	}
 }
+
+// Issue #89: an empty host binds all interfaces, so ":8080" must warn
+// exactly like "0.0.0.0:8080"; genuine loopback binds must not.
+func TestLoopbackWarning(t *testing.T) {
+	cases := []struct {
+		addr string
+		warn bool
+	}{
+		{"", false}, // unparseable: ListenAndServe reports it, no warning
+		{":8080", true},
+		{"127.0.0.1:8080", false},
+		{"0.0.0.0:8080", true},
+		{"[::1]:8080", false},
+		{"[::]:8080", true},
+		{"localhost:8080", false},
+		{"192.168.1.10:8080", true},
+	}
+	for _, c := range cases {
+		warning := loopbackWarning(c.addr)
+		if c.warn && warning == "" {
+			t.Errorf("loopbackWarning(%q) = \"\", want a warning", c.addr)
+		}
+		if !c.warn && warning != "" {
+			t.Errorf("loopbackWarning(%q) = %q, want no warning", c.addr, warning)
+		}
+		if c.warn && !strings.Contains(warning, "not loopback") {
+			t.Errorf("loopbackWarning(%q) = %q, want it to say not loopback", c.addr, warning)
+		}
+	}
+	if isLoopback("") {
+		t.Error(`isLoopback("") = true, want false (empty host binds all interfaces)`)
+	}
+}
