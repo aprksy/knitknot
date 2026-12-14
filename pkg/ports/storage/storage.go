@@ -14,16 +14,7 @@ import (
 // an error: it resurrects the edge, appending to its history.
 var ErrEdgeExists = errors.New("edge already exists")
 
-// StorageEngine handles persistence of nodes/edges.
-//
-// Copy contract (issue #94): values crossing this boundary are copies.
-// Reads return deep copies — Props (including nested maps/slices),
-// History snapshots, and Subgraphs — that the caller may mutate
-// freely without affecting stored state or racing other goroutines.
-// Writes store deep copies of the props they are given, so later
-// caller mutation cannot reach stored state either. Both backends
-// honour this: bolt by decoding fresh values per read, inmem by
-// cloning.
+// StorageEngine handles persistence of nodes/edges
 type StorageEngine interface {
 	AddNode(label string, props map[string]any) (string, error)
 	// AddEdge creates the (from, to, kind) edge. A live duplicate
