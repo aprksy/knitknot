@@ -180,34 +180,47 @@ func (s *Storage) AddEdgeWithMeta(from, to, kind string, props map[string]any, s
 		return fmt.Errorf("target node %q not found (looked up by id, then by fqn)", to)
 	}
 	from, to = fromID, toID
-
-	now := s.clock()
-	rev := int64(s.revCounter.Add(1))
-	tx := ensureTx(transaction)
-
 	id := fmt.Sprintf("%s->%s@%s", from, to, kind)
-	edge := &types.Edge{
-		ID:         id,
-		From:       from,
-		To:         to,
-		Kind:       kind,
-		Props:      copyMap(props),
-		Subgraphs:  map[string]*types.Subgraph{},
-		CreatedRev: rev,
-		History: []types.Snapshot{{
-			Rev:         rev,
-			EventTime:   now,
-			LogicalTime: now,
-			Props:       copyMap(props),
-			Source:      source,
-			Transaction: tx,
-		}},
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.edges[id] = edge
-	indexEdge(s, edge) // perf: edge-index
+
+	// ADR 0014: a live duplicate is an error and changes nothing — no
+	// overwrite, no snapshot, no event, no rev burned. A tombstoned
+	// edge resurrects in place so its history stays append-only.
+	edge, exists := s.edges[id]
+	if exists && edge.DeletedAt == nil {
+		return fmt.Errorf("%w: %s", storage.ErrEdgeExists, id)
+	}
+	now := s.clock()
+	rev := int64(s.revCounter.Add(1))
+	tx := ensureTx(transaction)
+	snap := types.Snapshot{
+		Rev:         rev,
+		EventTime:   now,
+		LogicalTime: now,
+		Props:       copyMap(props),
+		Source:      source,
+		Transaction: tx,
+	}
+	if exists {
+		edge.Props = copyMap(props)
+		edge.DeletedAt = nil
+		edge.History = append(edge.History, snap)
+	} else {
+		edge = &types.Edge{
+			ID:         id,
+			From:       from,
+			To:         to,
+			Kind:       kind,
+			Props:      copyMap(props),
+			Subgraphs:  map[string]*types.Subgraph{},
+			CreatedRev: rev,
+			History:    []types.Snapshot{snap},
+		}
+		s.edges[id] = edge
+		indexEdge(s, edge) // perf: edge-index
+	}
 	s.eventLog = append(s.eventLog, types.Event{
 		Rev:         rev,
 		EventTime:   now,
