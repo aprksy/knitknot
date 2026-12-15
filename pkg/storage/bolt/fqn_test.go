@@ -1,8 +1,11 @@
 package bolt
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
+
+	"github.com/aprksy/knitknot/pkg/ports/storage"
 )
 
 // ADR 0013 Part A — stable identity on the durable backend.
@@ -126,4 +129,27 @@ func containsStr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// Issue #104: duplicate FQN on the durable backend wraps the sentinel.
+func TestFQNDuplicateWrapsSentinel(t *testing.T) {
+	s := newTestStore(t)
+	first, err := s.AddNodeFQN("Table", "hr.employee.id", nil)
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	_, err = s.AddNodeFQN("Table", "hr.employee.id", nil)
+	if !errors.Is(err, storage.ErrDuplicateFQN) {
+		t.Fatalf("duplicate err = %v, want ErrDuplicateFQN", err)
+	}
+	if !containsStr(err.Error(), first) {
+		t.Fatalf("error %q does not name holder %q", err, first)
+	}
+	// Tombstoning frees the name; re-adding is not a duplicate.
+	if err := s.DeleteNode(first); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := s.AddNodeFQN("Table", "hr.employee.id", nil); err != nil {
+		t.Fatalf("reuse after delete: %v", err)
+	}
 }

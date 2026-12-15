@@ -140,6 +140,7 @@ func (s *Storage) Load(filename string, engine *graph.GraphEngine) (err error) {
 	s.nodes = make(map[string]*types.Node)
 	s.edges = make(map[string]*types.Edge)
 	s.nodesByLabel = make(map[string]map[string]*types.Node) // perf: index
+	s.nodesByFQN = make(map[string]string)                   // issue #104: rebuilt below
 	s.edgesByFrom = make(map[string]map[string]*types.Edge)  // perf: edge-index
 	s.edgesByTo = make(map[string]map[string]*types.Edge)    // perf: edge-index
 	s.edgesByKind = make(map[string]map[string]*types.Edge)  // perf: edge-index
@@ -163,6 +164,9 @@ func (s *Storage) Load(filename string, engine *graph.GraphEngine) (err error) {
 			s.nodesByLabel[n.Label] = make(map[string]*types.Node) // perf: index
 		} // perf: index
 		s.nodesByLabel[n.Label][id] = n // perf: index
+		if n.FQN != "" && n.DeletedAt == nil {
+			s.nodesByFQN[n.FQN] = id // issue #104: live-only FQN index
+		}
 	}
 	for id, e := range saved.Edges {
 		if len(e.History) == 0 {

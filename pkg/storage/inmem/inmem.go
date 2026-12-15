@@ -22,6 +22,7 @@ type Storage struct {
 	nodes        map[string]*types.Node
 	edges        map[string]*types.Edge
 	nodesByLabel map[string]map[string]*types.Node // label -> id -> *Node // perf: index
+	nodesByFQN   map[string]string                 // fqn -> id, live nodes only (issue #104)
 	edgesByFrom  map[string]map[string]*types.Edge // from-id -> edge-id -> *Edge // perf: edge-index
 	edgesByTo    map[string]map[string]*types.Edge // to-id -> edge-id -> *Edge // perf: edge-index
 	edgesByKind  map[string]map[string]*types.Edge // kind -> edge-id -> *Edge // perf: edge-index
@@ -36,6 +37,7 @@ func New() *Storage {
 		nodes:        make(map[string]*types.Node),
 		edges:        make(map[string]*types.Edge),
 		nodesByLabel: make(map[string]map[string]*types.Node), // perf: index
+		nodesByFQN:   make(map[string]string),
 		edgesByFrom:  make(map[string]map[string]*types.Edge), // perf: edge-index
 		edgesByTo:    make(map[string]map[string]*types.Edge), // perf: edge-index
 		edgesByKind:  make(map[string]map[string]*types.Edge), // perf: edge-index
@@ -54,12 +56,12 @@ func (s *Storage) AddNodeFQN(label, fqn string, props map[string]any) (string, e
 }
 
 // AddNodeFQNWithMeta is AddNodeFQN carrying provenance (sync path).
+// The duplicate check runs inside addNodeWithMeta under the write
+// lock, atomic with the insert (issue #104); a live duplicate returns
+// storage.ErrDuplicateFQN and changes nothing.
 func (s *Storage) AddNodeFQNWithMeta(label, fqn string, props map[string]any, source, transaction string) (string, error) {
 	if fqn == "" {
 		return "", errors.New("fqn must not be empty")
-	}
-	if holder, ok := s.GetNodeByFQN(fqn); ok {
-		return "", fmt.Errorf("duplicate fqn %q (already held by node %s)", fqn, holder.ID)
 	}
 	return s.addNodeWithMeta(label, props, source, transaction, fqn)
 }
@@ -71,12 +73,15 @@ func (s *Storage) GetNodeByFQN(fqn string) (*types.Node, bool) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, n := range s.nodes {
-		if n.FQN == fqn && n.DeletedAt == nil {
-			return cloneNode(n), true
-		}
+	id, ok := s.nodesByFQN[fqn]
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	n, ok := s.nodes[id]
+	if !ok || n.DeletedAt != nil {
+		return nil, false
+	}
+	return cloneNode(n), true
 }
 
 // ResolveNode maps a literal ID or an FQN to a current node ID. A
@@ -90,9 +95,9 @@ func (s *Storage) ResolveNode(ref string) (string, bool) {
 	if n, ok := s.nodes[ref]; ok && n.DeletedAt == nil {
 		return ref, true
 	}
-	for _, n := range s.nodes {
-		if n.FQN == ref && n.DeletedAt == nil {
-			return n.ID, true
+	if id, ok := s.nodesByFQN[ref]; ok {
+		if n, ok := s.nodes[id]; ok && n.DeletedAt == nil {
+			return id, true
 		}
 	}
 	return "", false
@@ -106,8 +111,24 @@ func (s *Storage) AddNodeWithMeta(label string, props map[string]any, source, tr
 func (s *Storage) addNodeWithMeta(label string, props map[string]any, source, transaction, fqn string) (string, error) {
 	id := generateID()
 	now := s.clock()
-	rev := int64(s.revCounter.Add(1))
 	tx := ensureTx(transaction)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.nodes[id]; exists {
+		return "", errors.New("node already exists")
+	}
+	// Issue #104: the FQN duplicate check is atomic with the insert —
+	// both run under the write lock against the live-only index, so
+	// concurrent adds of the same FQN cannot both pass. A duplicate
+	// changes nothing and burns no rev, mirroring ErrEdgeExists.
+	if fqn != "" {
+		if holder, ok := s.nodesByFQN[fqn]; ok {
+			return "", fmt.Errorf("%w %q (already held by node %s)", storage.ErrDuplicateFQN, fqn, holder)
+		}
+	}
+	rev := int64(s.revCounter.Add(1))
 	node := &types.Node{
 		ID:         id,
 		Label:      label,
@@ -124,14 +145,13 @@ func (s *Storage) addNodeWithMeta(label string, props map[string]any, source, tr
 			Transaction: tx,
 		}},
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if _, exists := s.nodes[id]; exists {
-		return "", errors.New("node already exists")
-	}
 	s.nodes[id] = node
+	if fqn != "" {
+		if s.nodesByFQN == nil {
+			s.nodesByFQN = make(map[string]string)
+		}
+		s.nodesByFQN[fqn] = id
+	}
 	if s.nodesByLabel[label] == nil { // perf: index
 		s.nodesByLabel[label] = make(map[string]*types.Node) // perf: index
 	} // perf: index
@@ -567,6 +587,9 @@ func (s *Storage) DeleteNodeWithMeta(id, source, transaction string) error {
 		Deleted:     true,
 	})
 	n.DeletedAt = &now
+	if n.FQN != "" && s.nodesByFQN[n.FQN] == id {
+		delete(s.nodesByFQN, n.FQN) // issue #104: keep the live-only index exact
+	}
 	n.FQN = "" // version: fqn — a tombstoned name is free for reuse
 	s.eventLog = append(s.eventLog, types.Event{
 		Rev:         rev,
