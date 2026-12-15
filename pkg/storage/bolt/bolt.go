@@ -380,7 +380,7 @@ func (s *Storage) checkFQNFreeTx(tx *bolt.Tx, fqn string) error {
 		return nil
 	}
 	if n, ok := getNode(tx, id); ok && n.DeletedAt == nil {
-		return fmt.Errorf("duplicate fqn %q (already held by node %s)", fqn, id)
+		return fmt.Errorf("%w %q (already held by node %s)", storage.ErrDuplicateFQN, fqn, id)
 	}
 	return nil
 }

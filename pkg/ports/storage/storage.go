@@ -14,6 +14,15 @@ import (
 // an error: it resurrects the edge, appending to its history.
 var ErrEdgeExists = errors.New("edge already exists")
 
+// ErrDuplicateFQN is returned by AddNodeFQN when a live node already
+// holds the FQN (issue #104). FQN uniqueness among live nodes is the
+// stable-identity contract (ADR 0013), so consumers must be able to
+// classify "identity already exists" with errors.Is instead of
+// string-matching. The wrapped message still names the FQN and the
+// holding node for debugging; a tombstoned node's FQN is free and
+// re-adding it is not an error.
+var ErrDuplicateFQN = errors.New("duplicate fqn")
+
 // StorageEngine handles persistence of nodes/edges.
 //
 // Copy contract (issue #94): values crossing this boundary are copies.
